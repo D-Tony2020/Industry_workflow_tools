@@ -53,3 +53,9 @@ OUTPUT_COLUMNS = [
 
 # ===== 图纸比对相关 =====
 DRAWING_PRINT_FOLDER = "待打印"                          # 待打印文件夹名
+
+# 合并打印时是否倒序合并。
+#   打印机出纸面朝上（先打的页压在最底下）→ True，拿到手从上往下是表格顺序
+#   打印机出纸面朝下 → False，正序合并即可
+# v1.2.10: 客户打印机维修后出纸方向改变，由 True 改为 False
+PRINT_REVERSE_ORDER = False

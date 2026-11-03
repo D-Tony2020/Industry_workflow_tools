@@ -24,7 +24,7 @@ import os
 import re
 import shutil
 
-from config import DRAWING_PRINT_FOLDER
+from config import DRAWING_PRINT_FOLDER, PRINT_REVERSE_ORDER
 
 
 # YY编号提取
@@ -443,14 +443,14 @@ def merge_and_print(ordered_paths):
             return 0, None
         return 1, None
 
-    # 多个文件: 倒序合并为单个PDF后打印
-    # 倒序原因: 打印机出纸面朝上，先打印的页在最底下，
-    # 倒序合并后拿到手从上往下翻正好是表格顺序
+    # 多个文件: 合并为单个PDF后打印，合并顺序由 PRINT_REVERSE_ORDER 决定
+    # （打印机出纸面朝上时需倒序，面朝下时正序，见 config.py）
     try:
         import pypdfium2 as pdfium
 
         merged = pdfium.PdfDocument.new()
-        for path in reversed(paths):
+        merge_order = reversed(paths) if PRINT_REVERSE_ORDER else paths
+        for path in merge_order:
             src = pdfium.PdfDocument(path)
             merged.import_pages(src)
             src.close()
