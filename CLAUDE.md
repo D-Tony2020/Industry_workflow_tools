@@ -117,7 +117,9 @@ factory_order_tool/
 - 打包使用 `build.bat`，必须在 `.venv` 虚拟环境中构建（避免打入无关依赖）
 - 打包产物输出到 `dist/订单转换工具_v{VERSION}/`
 - `mapping_table.xlsx` 含业务数据，不入 Git（在 .gitignore 中排除）
-- 当前版本：v1.0.0
+- 版本号以 `version.py` 为准
+- 回归测试：在 `factory_order_tool/` 下运行 `python -m unittest discover -s tests -v`（改 `pdf_parser.py` 前后都要跑）；仿真 PDF 夹具由 `tests/fixtures/gen_sim_po.py` 生成（需 reportlab，仅开发期）
+- 客户 PDF 解析异常时先跑 `python tests/diagnose_pdf.py <pdf>` 看漏项发生在表格路径还是文本兜底
 
 ### 返修/版本迭代流程
 

@@ -19,18 +19,49 @@ v1.2.5 鲁棒性建设（解析层防御性改造）:
   - 合计对账: 提取 PDF 末尾「合计数量 / 采购总含税金额」与所有项目实际汇总比对。
   - parse_purchase_order 改为返回三元组 (header, items, warnings)，
     把 "静默失败" 转为 "显式告警", GUI 据此向用户主动提示。
+
+v1.2.11 修复（久益11-16.pdf 第 8-11 项漏识别，备注折成两行的项）:
+  - 文本兜底锚点适配「理论交期」版式: 锚点行末尾可带理论交期日期 / 版本号，
+    规格可与料号同行；数量行可带品名前缀、单位行可带图号前缀；
+    折行备注的第二行（纯日期）并回备注。此前 v1.2.9 新版式下兜底一项都匹配不上，
+    项次缺失自检只能报警、补不回。
+  - 表格路径: 项次 cell 丢失的主行（项次列为空或子表从料号列开始，但以 YY 编号开头）
+    不再当续行并进上一项备注，交给全文兜底补回。
 """
 import pdfplumber
 import re
 
 
-# ===== 文本兜底解析所需正则 (v1.2.4) =====
-# 锚点行: "<项次> <YY编号> <单价> <含税金额>" 一行四列数字+编号
-_FALLBACK_MAIN_RE = re.compile(r"^\s*(\d+)\s+(YY\d{8,})\s+([\d,.]+)\s+([\d,.]+)\s*$")
-_FALLBACK_QTY_DATE_RE = re.compile(r"^([\d,.]+)\s+(\d{4}/\d{1,2}/\d{1,2})\s*$")
+# ===== 文本兜底解析所需正则 (v1.2.4, v1.2.11 适配理论交期版式) =====
+# 锚点行（v1.2.11 起兼容三种写法）:
+#   老版式:            "<项次> <YY编号> <单价> <含税金额>"
+#   理论交期版式:      "<项次> <YY编号> <单价> <含税金额> <理论交期日期>"
+#   规格与料号同行:    "<项次> <YY编号> <规格...> <单价> <含税金额> [<理论交期日期>]"
+# v1.2.10 及以前只认老版式；v1.2.9 生久 PDF 加了「理论交期」列后，锚点行末尾多一个
+# 日期，导致整个文本兜底（含 v1.2.5 的项次缺失补全）对新版 PDF 一项都匹配不上。
+_NUM = r"\d[\d,]*(?:\.\d+)?"
+_DATE = r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}"
+_FALLBACK_MAIN_RE = re.compile(
+    r"^\s*(\d+)\s+(YY\d{8,})"
+    r"(?:\s+(.*?))?"                      # 可选: 与料号同一行的规格
+    r"\s+(" + _NUM + r")\s+(" + _NUM + r")"  # 单价 含税金额
+    r"(?:\s+(" + _DATE + r"))?"            # 可选: 理论交期日期
+    r"(?:\s+([A-Z][/.]?\d*))?"             # 可选: 同行版本号
+    r"\s*$"
+)
+# 数量 + 到货日期，前面可能带品名（及规格第二行）: "24AWG单股多芯 1,880.000 2026-12-10"
+_FALLBACK_QTY_DATE_RE = re.compile(
+    r"^(?:(.*?)\s+)?(" + _NUM + r")\s+(" + _DATE + r")\s*$"
+)
 _FALLBACK_VER_RE = re.compile(r"^[A-Z][/.]?\d*$")
-_FALLBACK_UNIT_TAX_RE = re.compile(r"^(PCS|个|条|套)\s+([\d.]+%)\s*$")
+# 单位 + 税率，前面可能带图号: "DX-170406-05 PCS 13.00%" / "- PCS 13.00%"
+_FALLBACK_UNIT_TAX_RE = re.compile(r"^(?:(.*?)\s+)?(PCS|个|条|套)\s+([\d.]+%)\s*$")
+# 折行备注的第二行常常只剩一个日期: "2026/11/23"
+_FALLBACK_BARE_DATE_RE = re.compile(r"^" + _DATE + r"$")
+_PRODUCT_NAME_KEYS = ("AWG", "成品线材", "单股")
 _TRAILING_VER_RE = re.compile(r"\s+([A-Z][/.]?\d+)$")
+# v1.2.11: 表格路径里"项次列为空、料号列以 YY 编号开头"的行 = 丢了项次的主行
+_ORPHAN_MAIN_ROW_RE = re.compile(r"^YY\d{8,}")
 # 用于判定本页文本中是否含订单项行（决定是否需要兜底）
 _PAGE_HAS_ITEM_RE = re.compile(r"^\s*\d+\s+YY\d{8,}", re.MULTILINE)
 
@@ -260,6 +291,14 @@ def _parse_table(table):
             if current_item:
                 items.append(current_item)
             current_item = _parse_main_row(cells)
+        elif _ORPHAN_MAIN_ROW_RE.match(first_cell) or _ORPHAN_MAIN_ROW_RE.match(cells[1]):
+            # v1.2.11: 项次 cell 丢失的主行（表格线断开时 pdfplumber 会把项次列
+            #   合并或丢弃，或把表格切成从料号列开始的子表，但料号仍以 YY 开头）。
+            #   不能当续行并进上一项的备注，否则上一项备注会混入下一项的料号/规格/图号。
+            #   这里收尾上一项并丢弃本行及其续行，缺失项次交给 _post_validate 全文兜底补回。
+            if current_item:
+                items.append(current_item)
+            current_item = None
         elif current_item and cells[1]:
             # 续行 - 补充备注
             _parse_continuation(current_item, cells)
@@ -414,8 +453,8 @@ def _parse_text_fallback(text):
         item = {
             "项次": m.group(1),
             "料件编号": m.group(2),
-            "单价": m.group(3).replace(",", ""),
-            "含税金额": m.group(4).replace(",", ""),
+            "单价": m.group(4).replace(",", ""),
+            "含税金额": m.group(5).replace(",", ""),
             "品名": "",
             "图号": "",
             "规格": "",
@@ -426,16 +465,27 @@ def _parse_text_fallback(text):
             "备注": "",
             "交期回复": "",
         }
+        # 理论交期日期 / 同行版本号: 与表格路径一致，按 "日期\n版本" 存入交期回复，
+        # 由 drawing_checker.extract_version_from_reply 跳过日期取版本号
+        reply_parts = [p for p in (m.group(6), m.group(7)) if p]
 
-        # 锚点上方 1-2 行查找规格首行
-        for k in range(i - 1, max(-1, i - 3), -1):
-            prev = lines[k].strip()
-            if prev and not _FALLBACK_MAIN_RE.match(prev):
-                if "RoHS" in prev or "UL" in prev.upper() or "/" in prev:
-                    item["规格"] = prev.rstrip(";").rstrip("\\")
-                break
+        inline_spec = (m.group(3) or "").strip()
+        if inline_spec:
+            item["规格"] = inline_spec.rstrip(";").rstrip("\\")
+        else:
+            # 锚点上方 1-2 行查找规格首行（老版式规格单独占一行）
+            for k in range(i - 1, max(-1, i - 3), -1):
+                prev = lines[k].strip()
+                if prev and not _FALLBACK_MAIN_RE.match(prev):
+                    # 上一项折行备注的尾巴（纯日期 / 含"需求"）不是规格
+                    if _FALLBACK_BARE_DATE_RE.match(prev) or "需求" in prev:
+                        break
+                    if "RoHS" in prev or "UL" in prev.upper() or "/" in prev:
+                        item["规格"] = prev.rstrip(";").rstrip("\\")
+                    break
 
         # 锚点下方扫至下一锚点或满 12 行
+        last_kind = None
         for j in range(1, 12):
             if i + j >= len(lines):
                 break
@@ -444,44 +494,15 @@ def _parse_text_fallback(text):
                 continue
             if _FALLBACK_MAIN_RE.match(n):
                 break
-
-            # 数量 + 日期
-            qd = _FALLBACK_QTY_DATE_RE.match(n)
-            if qd:
-                item["采购数量"] = qd.group(1).replace(",", "")
-                item["出货日期"] = qd.group(2)
-                continue
-
-            # 单位 + 税率
-            ut = _FALLBACK_UNIT_TAX_RE.match(n)
-            if ut:
-                item["采购单位"] = ut.group(1)
-                item["税率"] = ut.group(2)
-                continue
-
-            # 版本号独占一行（A01 / B/0 / A.1 / A 等）
-            if _FALLBACK_VER_RE.match(n) and len(n) <= 5:
-                if not item["交期回复"]:
-                    item["交期回复"] = n
-                continue
-
-            # 品名（含线规关键词）
-            if not item["品名"] and ("AWG" in n or "成品线材" in n or "单股" in n):
-                # 品名末尾若有版本号 token，拆出来作为交期回复
-                tv = _TRAILING_VER_RE.search(n)
-                if tv:
-                    item["品名"] = n[: tv.start()].strip()
-                    if not item["交期回复"]:
-                        item["交期回复"] = tv.group(1)
-                else:
-                    item["品名"] = n
-                continue
+            # 撞上合计行 / 下一页表头，本项结束
+            if "合计" in n or "项次" in n or "采购单号" in n:
+                break
 
             # 备注（含 "需求" 且有项目编号前缀或生产/研发/报废类标记）
             if "需求" in n and any(
                 tag in n
                 for tag in (
-                    "SA", "SB", "SC", "SD", "SE", "SF", "SG", "SZ",
+                    "SA", "SB", "SC", "SD", "SE", "SF", "SG", "SJ", "SZ",
                     "生产", "研发", "报废",
                 )
             ):
@@ -489,16 +510,91 @@ def _parse_text_fallback(text):
                     item["备注"] += " " + n
                 else:
                     item["备注"] = n
+                last_kind = "remark"
+                continue
+
+            # 折行备注的第二行（v1.2.11）: 紧跟备注的纯日期行
+            if last_kind == "remark" and _FALLBACK_BARE_DATE_RE.match(n):
+                item["备注"] += " " + n
+                continue
+
+            # 数量 + 日期（前面可能带品名 / 规格第二行）
+            qd = _FALLBACK_QTY_DATE_RE.match(n)
+            if qd and not item["采购数量"]:
+                item["采购数量"] = qd.group(2).replace(",", "")
+                item["出货日期"] = qd.group(3)
+                prefix = (qd.group(1) or "").strip()
+                if prefix:
+                    _absorb_name_and_spec(item, prefix)
+                last_kind = "qty"
+                continue
+
+            # 单位 + 税率（前面可能带图号）
+            ut = _FALLBACK_UNIT_TAX_RE.match(n)
+            if ut and not item["采购单位"]:
+                item["采购单位"] = ut.group(2)
+                item["税率"] = ut.group(3)
+                dwg = (ut.group(1) or "").strip()
+                if dwg:
+                    item["图号"] = dwg
+                last_kind = "unit"
+                continue
+
+            # 版本号独占一行（A01 / B/0 / A.1 / A 等）
+            if _FALLBACK_VER_RE.match(n) and len(n) <= 5:
+                if n not in reply_parts:
+                    reply_parts.append(n)
+                last_kind = "ver"
+                continue
+
+            # 品名（含线规关键词）
+            if not item["品名"] and any(k in n for k in _PRODUCT_NAME_KEYS):
+                # 品名末尾若有版本号 token，拆出来作为交期回复
+                tv = _TRAILING_VER_RE.search(n)
+                if tv:
+                    item["品名"] = n[: tv.start()].strip()
+                    if tv.group(1) not in reply_parts:
+                        reply_parts.append(tv.group(1))
+                else:
+                    item["品名"] = n
+                last_kind = "name"
+                continue
+
+            # 图号独占一行
+            if not item["图号"] and (n.startswith("DX-") or n == "-"):
+                item["图号"] = n
+                last_kind = "dwg"
                 continue
 
             # 续行规格（包含 / 或以 ; 结尾，且品名尚未识别）
-            if not item["品名"] and ("/" in n or n.endswith(";")):
+            if (
+                not item["品名"]
+                and ("/" in n or n.endswith(";"))
+                and not _FALLBACK_BARE_DATE_RE.match(n)
+            ):
                 tail = n.rstrip(";").rstrip("\\")
                 if item["规格"]:
                     item["规格"] += " " + tail
                 else:
                     item["规格"] = tail
+                last_kind = "spec"
 
+        item["交期回复"] = "\n".join(reply_parts)
         items.append(item)
 
     return items
+
+
+def _absorb_name_and_spec(item, prefix):
+    """数量行前缀拆分（v1.2.11）: "24AWG单股多芯 川】;PVC套管" ->
+    品名 = 首个含线规关键词的 token，其余视为规格第二行。"""
+    tokens = prefix.split()
+    rest = []
+    for tok in tokens:
+        if not item["品名"] and any(k in tok for k in _PRODUCT_NAME_KEYS):
+            item["品名"] = tok
+        else:
+            rest.append(tok)
+    if rest:
+        tail = " ".join(rest).rstrip(";").rstrip("\\")
+        item["规格"] = (item["规格"] + " " + tail).strip()
