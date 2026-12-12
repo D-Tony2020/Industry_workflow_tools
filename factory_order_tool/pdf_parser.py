@@ -19,20 +19,42 @@ v1.2.5 鲁棒性建设（解析层防御性改造）:
   - 合计对账: 提取 PDF 末尾「合计数量 / 采购总含税金额」与所有项目实际汇总比对。
   - parse_purchase_order 改为返回三元组 (header, items, warnings)，
     把 "静默失败" 转为 "显式告警", GUI 据此向用户主动提示。
+
+v1.2.11 修复「项次 cell 被整行污染」导致的整项漏识别（久益11-16 第 8~11 项）:
+  - 主路径: 生久新版 PDF 部分行表格线异常, pdfplumber 把整个订单项文本塞进第 0 列,
+    cells[0] 形如 "8 YY60030113 RoHS/...; 0.2000 376.00 2026-12-12\\n...", 第 1~5 列仍完好。
+    旧逻辑要求 cells[0] 是纯数字, 该行既不算新项、又被误当上一项续行（污染上一项备注）。
+    现从 cells[0] 开头抽出项次, 其余字段走标准列解析, 缺失字段用文本解析器补齐。
+  - 兜底路径: 文本兜底锚点正则只认老排版「项次 YY 单价 金额」, 生久新版锚点行内嵌规格
+    且末尾带理论交期日期, 旧兜底对新版 PDF 一项都匹配不上（整层失效）。现兼容两种排版。
 """
 import pdfplumber
 import re
 
 
-# ===== 文本兜底解析所需正则 (v1.2.4) =====
-# 锚点行: "<项次> <YY编号> <单价> <含税金额>" 一行四列数字+编号
-_FALLBACK_MAIN_RE = re.compile(r"^\s*(\d+)\s+(YY\d{8,})\s+([\d,.]+)\s+([\d,.]+)\s*$")
-_FALLBACK_QTY_DATE_RE = re.compile(r"^([\d,.]+)\s+(\d{4}/\d{1,2}/\d{1,2})\s*$")
+# ===== 文本兜底解析所需正则 (v1.2.4, v1.2.11 兼容生久新版排版) =====
+_NUM = r"[\d,]*\d(?:\.\d+)?"
+_DATE = r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}"
+# 锚点行（两种排版）:
+#   老排版:   "<项次> <YY编号> <单价> <含税金额>"
+#   生久新版: "<项次> <YY编号> <规格首行> <单价> <含税金额> [<理论交期日期>]"
+# 规格为可选的惰性匹配, 行尾锚定保证「单价/金额」取的是日期前最后两个数值 token。
+_FALLBACK_MAIN_RE = re.compile(
+    rf"^\s*(\d+)\s+(YY\d{{8,}})(?:\s+(.*?))?\s+({_NUM})\s+({_NUM})(?:\s+({_DATE}))?\s*$"
+)
+# 数量 + 到货日期（老排版 yyyy/mm/dd, 新版 yyyy-mm-dd）
+# 新版偶发版本号与之同行（如 "920.000 2026-12-10 A01"）
+_FALLBACK_QTY_DATE_RE = re.compile(rf"^({_NUM})\s+({_DATE})(?:\s+([A-Z][/.]?\d*))?\s*$")
 _FALLBACK_VER_RE = re.compile(r"^[A-Z][/.]?\d*$")
-_FALLBACK_UNIT_TAX_RE = re.compile(r"^(PCS|个|条|套)\s+([\d.]+%)\s*$")
+# 单位 + 税率；新版该行前面带图号（如 "DX-170406-05 PCS 13.00%" / "- PCS 13.00%"）
+_FALLBACK_UNIT_TAX_RE = re.compile(r"^(?:(\S+)\s+)?(PCS|个|条|套)\s+([\d.]+%)\s*$")
 _TRAILING_VER_RE = re.compile(r"\s+([A-Z][/.]?\d+)$")
+# 备注折行后单独成行的日期（如 "…-WW：" 换行 "2026/11/23"）
+_PURE_DATE_RE = re.compile(rf"^{_DATE}$")
 # 用于判定本页文本中是否含订单项行（决定是否需要兜底）
 _PAGE_HAS_ITEM_RE = re.compile(r"^\s*\d+\s+YY\d{8,}", re.MULTILINE)
+# v1.2.11: 项次 cell 被整行文本污染时, 从开头识别「项次 YY编号」
+_POLLUTED_SEQ_RE = re.compile(r"^\s*(\d+)\s+(YY\d{8,})")
 
 # ===== 合计行抓取（v1.2.5）=====
 _TOTAL_QTY_RE = re.compile(r"合计数量[:：]?\s*([\d,]+(?:\.\d+)?)")
@@ -260,6 +282,11 @@ def _parse_table(table):
             if current_item:
                 items.append(current_item)
             current_item = _parse_main_row(cells)
+        # v1.2.11: 项次 cell 被整行文本污染（"8 YY60030113 RoHS/... 0.2000 ..."）
+        elif first_cell and _POLLUTED_SEQ_RE.match(first_cell):
+            if current_item:
+                items.append(current_item)
+            current_item = _parse_polluted_main_row(cells)
         elif current_item and cells[1]:
             # 续行 - 补充备注
             _parse_continuation(current_item, cells)
@@ -360,6 +387,31 @@ def _parse_main_row(cells):
     return item
 
 
+def _parse_polluted_main_row(cells):
+    """v1.2.11: 解析「项次 cell 被整行污染」的主行。
+
+    实测（久益11-16 第 8~11 项）:
+        cells[0] = "8 YY60030113 RoHS/...; 0.2000 376.00 2026-12-12\\n24AWG单股多芯\\n
+                    1,880.000 2026-12-10\\nA\\nDX-170406-04 PCS 13.00%\\n
+                    SA240925.../... 需求11/24 - - -WW：\\n2026/11/23"
+        cells[1:] = 标准分列结构（YY+规格/品名/图号、单价/数量/单位、金额/日期/税率、理论交期）
+    该行之后没有独立续行, 备注只存在于被污染的 cells[0] 末尾。
+
+    策略: 项次取 cells[0] 开头数字, 字段以标准列解析为准;
+    标准列解析为空的字段（备注, 或极端情况下整列缺失）由 cells[0] 的文本解析补齐。
+    """
+    raw = cells[0]
+    seq = _POLLUTED_SEQ_RE.match(raw).group(1)
+    item = _parse_main_row([seq] + list(cells[1:]))
+
+    flat = _parse_text_fallback(raw)
+    if flat and flat[0]["项次"] == seq:
+        for key, val in flat[0].items():
+            if not item.get(key) and val:
+                item[key] = val
+    return item
+
+
 def _parse_continuation(item, cells):
     """解析续行，补充备注信息 + 版本号（v1.2.9）"""
     col1 = cells[1] if len(cells) > 1 else ""
@@ -414,8 +466,8 @@ def _parse_text_fallback(text):
         item = {
             "项次": m.group(1),
             "料件编号": m.group(2),
-            "单价": m.group(3).replace(",", ""),
-            "含税金额": m.group(4).replace(",", ""),
+            "单价": m.group(4).replace(",", ""),
+            "含税金额": m.group(5).replace(",", ""),
             "品名": "",
             "图号": "",
             "规格": "",
@@ -424,18 +476,33 @@ def _parse_text_fallback(text):
             "出货日期": "",
             "税率": "",
             "备注": "",
-            "交期回复": "",
+            # 新版排版: 理论交期日期在锚点行, 版本号在下方独占一行,
+            # 与主路径保持同一格式 "日期\n版本号"（drawing_checker 智能提取版本号）
+            "交期回复": m.group(6) or "",
         }
+        ver_found = False
 
-        # 锚点上方 1-2 行查找规格首行
-        for k in range(i - 1, max(-1, i - 3), -1):
-            prev = lines[k].strip()
-            if prev and not _FALLBACK_MAIN_RE.match(prev):
-                if "RoHS" in prev or "UL" in prev.upper() or "/" in prev:
-                    item["规格"] = prev.rstrip(";").rstrip("\\")
-                break
+        if m.group(3):
+            # 新版排版: 规格首行内嵌在锚点行
+            item["规格"] = m.group(3).strip().rstrip(";").rstrip("\\")
+        else:
+            # 老排版: 锚点上方 1-2 行查找规格首行
+            for k in range(i - 1, max(-1, i - 3), -1):
+                prev = lines[k].strip()
+                if prev and not _FALLBACK_MAIN_RE.match(prev):
+                    if "RoHS" in prev or "UL" in prev.upper() or "/" in prev:
+                        item["规格"] = prev.rstrip(";").rstrip("\\")
+                    break
+
+        def _set_version(ver):
+            nonlocal ver_found
+            if ver_found:
+                return
+            item["交期回复"] = (item["交期回复"] + "\n" + ver) if item["交期回复"] else ver
+            ver_found = True
 
         # 锚点下方扫至下一锚点或满 12 行
+        last_key = None
         for j in range(1, 12):
             if i + j >= len(lines):
                 break
@@ -445,24 +512,35 @@ def _parse_text_fallback(text):
             if _FALLBACK_MAIN_RE.match(n):
                 break
 
+            # 备注折行: 上一行是备注且以冒号结尾、本行是单独日期（"…-WW：" + "2026/11/23"）
+            if last_key == "备注" and _PURE_DATE_RE.match(n) and item["备注"].endswith(("：", ":")):
+                item["备注"] += n
+                continue
+
             # 数量 + 日期
             qd = _FALLBACK_QTY_DATE_RE.match(n)
             if qd:
                 item["采购数量"] = qd.group(1).replace(",", "")
                 item["出货日期"] = qd.group(2)
+                if qd.group(3):
+                    _set_version(qd.group(3))
+                last_key = "采购数量"
                 continue
 
-            # 单位 + 税率
+            # [图号] + 单位 + 税率
             ut = _FALLBACK_UNIT_TAX_RE.match(n)
             if ut:
-                item["采购单位"] = ut.group(1)
-                item["税率"] = ut.group(2)
+                if ut.group(1):
+                    item["图号"] = ut.group(1)
+                item["采购单位"] = ut.group(2)
+                item["税率"] = ut.group(3)
+                last_key = "税率"
                 continue
 
             # 版本号独占一行（A01 / B/0 / A.1 / A 等）
             if _FALLBACK_VER_RE.match(n) and len(n) <= 5:
-                if not item["交期回复"]:
-                    item["交期回复"] = n
+                _set_version(n)
+                last_key = "交期回复"
                 continue
 
             # 品名（含线规关键词）
@@ -471,10 +549,10 @@ def _parse_text_fallback(text):
                 tv = _TRAILING_VER_RE.search(n)
                 if tv:
                     item["品名"] = n[: tv.start()].strip()
-                    if not item["交期回复"]:
-                        item["交期回复"] = tv.group(1)
+                    _set_version(tv.group(1))
                 else:
                     item["品名"] = n
+                last_key = "品名"
                 continue
 
             # 备注（含 "需求" 且有项目编号前缀或生产/研发/报废类标记）
@@ -489,6 +567,7 @@ def _parse_text_fallback(text):
                     item["备注"] += " " + n
                 else:
                     item["备注"] = n
+                last_key = "备注"
                 continue
 
             # 续行规格（包含 / 或以 ; 结尾，且品名尚未识别）
@@ -498,6 +577,19 @@ def _parse_text_fallback(text):
                     item["规格"] += " " + tail
                 else:
                     item["规格"] = tail
+                last_key = "规格"
+                continue
+
+            # 规格折行尾巴后跟版本号（如 "XHP-4P A06"）: 仅在税率行之前（仍处于本项上半区）提取
+            if not ver_found and not item["税率"]:
+                tv = _TRAILING_VER_RE.search(n)
+                if tv:
+                    _set_version(tv.group(1))
+                    last_key = "交期回复"
+                    continue
+
+            # 未识别行（页眉/页脚等）: 打断「备注折行」的连续性
+            last_key = None
 
         items.append(item)
 
