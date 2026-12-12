@@ -34,7 +34,9 @@ YY_CODE_PATTERN = re.compile(r"(YY\d{8,})")
 _CLEAN_JY_PATTERN = re.compile(r"(?:J\d+|YY\d+)")
 
 # 版本号模式: 大写字母 + 可选分隔符 + 1位以上数字（兼容 A0/B0/A.1/A/0 等单位数格式）
-_VERSION_PATTERN = re.compile(r"([A-Z][/.]?\d+)")
+# v1.3.0: 要求字母前不是字母、数字后不是字母数字（token 边界），
+#   避免把 "UL1007" 识别成 "L1007"、把 "XHP4" 识别成 "P4"。
+_VERSION_PATTERN = re.compile(r"(?<![A-Za-z])([A-Z][/.]?\d+)(?![A-Za-z\d])")
 
 
 # ========== 版本号提取 ==========
@@ -89,7 +91,8 @@ def extract_version_from_reply(reply_text):
     """
     if not reply_text or not reply_text.strip():
         return None
-    text = reply_text.strip()
+    # v1.3.0: 统一大写（客户手填小写 "a02" 时与图纸文件名版本一致比较）
+    text = reply_text.strip().upper()
 
     # 版本号 token: 字母 + 可选分隔符 + 至少1位数字，或纯字母
     version_re = re.compile(r"^([A-Z][/.]?\d+|[A-Z])$")
@@ -139,6 +142,8 @@ def extract_version_from_filename(filename):
     """
     # 删除J编号和YY编号
     cleaned = _CLEAN_JY_PATTERN.sub("", filename)
+    # v1.3.0: 去掉扩展名并统一大写（兼容人工命名的小写版本号 "-a01.pdf"）
+    cleaned = re.sub(r"\.pdf$", "", cleaned, flags=re.IGNORECASE).upper()
 
     # 主模式: 字母 + 可选分隔符 + 至少1位数字（A01, B/01, A.1, A0）
     match = _VERSION_PATTERN.search(cleaned)
@@ -148,7 +153,7 @@ def extract_version_from_filename(filename):
     # 回退: 分隔符/括号后的纯字母版本号（如 "-A.pdf", "-A导线.pdf", "（A）.pdf"）
     # 前置: 分隔符(-/空格) 或 括号（/(
     # 后置: 终止符(.pdf/空格/中文/括号)
-    fallback = re.search(r'[-\s（(]([A-Z])(?=[.\s\u4e00-\u9fff（()）)])', cleaned)
+    fallback = re.search(r'[-\s（(]([A-Z])(?=$|[.\s\u4e00-\u9fff（()）)])', cleaned)
     if fallback:
         return fallback.group(1)
 

@@ -22,3 +22,10 @@ factory_order_tool/test_output.xlsx
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+# 运行时产物（v1.3.0）
+factory_order_tool/logs/
+factory_order_tool/诊断包/
+factory_order_tool/settings.json
+cli_result.json
+.pytest_cache/

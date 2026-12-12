@@ -53,6 +53,16 @@ if (-not (Test-Path (Join-Path $old '订单转换工具.exe'))) {
     exit 1
 }
 
+# v1.3.0: 旧版程序仍在运行时，整体移动目录会因文件占用失败 → 先提示关闭
+$running = Get-Process -Name '订单转换工具' -ErrorAction SilentlyContinue
+if ($running) {
+    [System.Windows.Forms.MessageBox]::Show(
+        '检测到「订单转换工具」正在运行，请先关闭它，然后重新双击「升级.bat」。',
+        '请先关闭程序', 'OK', 'Warning'
+    ) | Out-Null
+    exit 1
+}
+
 # 防止"旧目录 = 升级包目录"自我吞噬
 if ((Resolve-Path $old).Path -eq (Resolve-Path $pkg).Path) {
     [System.Windows.Forms.MessageBox]::Show(

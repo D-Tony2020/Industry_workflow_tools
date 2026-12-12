@@ -1,4 +1,8 @@
-"""工厂订单PDF转Excel工具 - 主界面 v1.2.0"""
+"""工厂订单PDF转Excel工具 - 主界面
+
+v1.3.0: 业务逻辑统一走 pipeline（与 CLI 共用）；红色告警导出前二次确认；
+        全局异常兜底 + 日志 + 「导出诊断包」；带参数启动时进入命令行模式（见 cli.py）。
+"""
 import os
 import sys
 import json
@@ -8,7 +12,9 @@ from tkinter import ttk, filedialog, messagebox
 
 from version import VERSION, APP_NAME, BUILD_DATE
 from config import MAPPING_TABLE_PATH, APP_DIR, DRAWING_PRINT_FOLDER
-from pdf_parser import parse_purchase_order
+import pipeline
+import validator
+from app_logging import get_logger, get_log_dir, install_excepthook
 from code_mapper import load_mapping_table, apply_mapping, get_mapping_stats
 from excel_writer import write_output_excel
 from drawing_checker import check_drawings, get_check_stats, merge_and_print
@@ -24,7 +30,7 @@ def _load_settings():
             with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
                 return json.load(f)
         except Exception:
-            pass
+            get_logger().warning("settings.json 读取失败", exc_info=True)
     return {}
 
 
@@ -34,7 +40,7 @@ def _save_settings(data):
         with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
     except Exception:
-        pass
+        get_logger().warning("settings.json 保存失败", exc_info=True)
 
 # 预览表格显示的列
 PREVIEW_COLUMNS = [
@@ -122,6 +128,8 @@ class OrderConverterApp:
         self.output_rows = []
         self.mapping = {}
         self.drawing_results = []
+        self.issues = []          # v1.3.0 校验层问题清单
+        self.blocking = False     # v1.3.0 存在红色问题 → 导出前二次确认
         self.status_text = tk.StringVar(value="就绪 - 请选择PDF文件")
 
         # 加载用户设置（图纸库路径等）
@@ -174,6 +182,9 @@ class OrderConverterApp:
         ttk.Button(tool_frame, text="关于", command=self._show_about).pack(
             side=tk.RIGHT, padx=2
         )
+        ttk.Button(
+            tool_frame, text="导出诊断包", command=self._export_diagnostics
+        ).pack(side=tk.RIGHT, padx=2)
 
         # ===== 解析告警条（v1.2.5）默认隐藏 =====
         # 当 PDF 解析自检（项次连续性 / 合计对账）发现异常时显示
@@ -361,14 +372,25 @@ class OrderConverterApp:
         btn.config(bg="#E74C3C", fg="white", activebackground="#C0392B",
                    activeforeground="white")
 
-    @staticmethod
-    def _unhighlight_btn(btn, text=None):
-        """将 tk.Button 恢复为默认状态"""
+    _BTN_DEFAULTS = None
+
+    @classmethod
+    def _unhighlight_btn(cls, btn, text=None):
+        """将 tk.Button 恢复为默认状态
+
+        v1.3.0: 默认配色取自一个新建按钮的实际值（Windows 上即 SystemButtonFace），
+        不再硬编码 Windows 专有颜色名（非 Windows 环境会抛异常，导致映射表被误判为加载失败）。
+        """
         if text:
             btn.config(text=text)
-        btn.config(bg="SystemButtonFace", fg="SystemButtonText",
-                   activebackground="SystemButtonFace",
-                   activeforeground="SystemButtonText")
+        if cls._BTN_DEFAULTS is None:
+            probe = tk.Button(btn.master)
+            cls._BTN_DEFAULTS = {
+                k: probe.cget(k)
+                for k in ("bg", "fg", "activebackground", "activeforeground")
+            }
+            probe.destroy()
+        btn.config(**cls._BTN_DEFAULTS)
 
     # ========== 解析告警条 (v1.2.5) ==========
 
@@ -408,12 +430,31 @@ class OrderConverterApp:
         # 每次解析前先重置告警条
         self._hide_warning_bar()
 
+        log = get_logger()
+        log.info("开始解析: %s", path)
+        self.issues, self.blocking = [], False
         try:
-            self.header_info, items, warnings = parse_purchase_order(path)
+            res = pipeline.parse(path)
+            self.header_info, items, warnings = res["header"], res["items"], res["warnings"]
         except Exception as e:
-            messagebox.showerror("解析错误", f"PDF解析失败:\n{e}")
+            log.exception("PDF 解析失败: %s", path)
+            messagebox.showerror(
+                "解析错误",
+                f"PDF解析失败:\n{e}\n\n请点击右上角「导出诊断包」，把生成的 zip 发给开发支持。",
+            )
             self.status_text.set("解析失败")
             return
+
+        self.issues = warnings.get("issues", [])
+        self.blocking = validator.has_red(self.issues)
+        log.info(
+            "解析完成: %d 项, 问题 %s, 对账 qty %s/%s amount %s/%s",
+            len(items), validator.summarize(self.issues),
+            warnings.get("actual_total_qty"), warnings.get("expected_total_qty"),
+            warnings.get("actual_total_amount"), warnings.get("expected_total_amount"),
+        )
+        for issue in self.issues:
+            log.info("校验问题 %s", issue)
 
         if not items:
             messagebox.showwarning("提示", "未从PDF中解析到任何订单数据")
@@ -449,81 +490,43 @@ class OrderConverterApp:
             self._unhighlight_btn(self.open_mapping_btn, "打开映射表(Excel)")
 
     def _handle_parse_warnings(self, warnings):
-        """v1.2.5 处理解析层自检结果。
+        """处理解析层自检 + 校验层结果（v1.3.0 统一由 warnings["issues"] 驱动）。
 
-        三类信号:
-          1. fallback_unresolved 非空: 项次彻底缺失，**红色告警条 + 强制弹窗**
-          2. qty_mismatch / amount_mismatch: 合计对账失败，**红色告警条 + 强制弹窗**
-          3. fallback_recovered 非空且 unresolved 为空: 兜底已自动补回, **黄色提示条**, 不弹窗
+          - 红色问题（项次补不回 / 合计对账失败 / 项次重复 / 数量无法识别 / 缺料号）:
+            红色告警条 + 强制弹窗；导出时需二次确认
+          - 只有黄色问题（兜底已补回 / 无合计行 / 单行金额不一致 / 未知单位 / 日期异常）:
+            黄色提示条，不弹窗、不拦截
         """
-        bar_msgs = []
-        modal_msgs = []
-        bar_color = None  # "red" or "yellow"
-
-        recov = warnings.get("fallback_recovered", [])
-        unres = warnings.get("fallback_unresolved", [])
-        miss = warnings.get("missing_seq", [])
-
-        if unres:
-            bar_color = "red"
-            bar_msgs.append(
-                f"⚠ 项次缺失（兜底补不回）: {unres}。"
-                f" 该 PDF 解析存在静默漏失风险，请人工核对原 PDF。"
-            )
-            modal_msgs.append(
-                f"以下项次在 PDF 中标注但解析失败：{unres}\n\n"
-                f"请用 PDF 阅读器对照原文件确认是否漏检，必要时联系开发支持。"
-            )
-        elif recov:
-            bar_color = "yellow"
-            bar_msgs.append(
-                f"⚙ 解析层自动兜底已生效，补回项次: {recov}（共 {len(recov)} 项）。"
-                f"   原 PDF 第 {miss[0] if miss else '?'}-{miss[-1] if miss else '?'} 项排版异常，已自动恢复，结果可信。"
-            )
-
-        # 合计对账
-        if warnings.get("qty_mismatch"):
-            bar_color = "red"
-            bar_msgs.append(
-                f"⚠ 合计数量对账失败: PDF声明 {warnings['expected_total_qty']}"
-                f" vs 实际汇总 {warnings['actual_total_qty']:.2f}"
-            )
-            modal_msgs.append(
-                f"PDF 末尾合计数量为 {warnings['expected_total_qty']}, "
-                f"但所有项目的采购数量之和为 {warnings['actual_total_qty']:.2f}\n\n"
-                f"请检查是否有项目漏检或数量解析错误。"
-            )
-        if warnings.get("amount_mismatch"):
-            bar_color = "red"
-            bar_msgs.append(
-                f"⚠ 合计金额对账失败: PDF声明 {warnings['expected_total_amount']}"
-                f" vs 实际汇总 {warnings['actual_total_amount']:.2f}"
-            )
-            modal_msgs.append(
-                f"PDF 末尾合计金额为 {warnings['expected_total_amount']}, "
-                f"但所有项目的含税金额之和为 {warnings['actual_total_amount']:.2f}\n\n"
-                f"请检查是否有项目漏检或金额解析错误。"
-            )
-
-        if not bar_msgs:
+        issues = warnings.get("issues", [])
+        if not issues:
             return  # 一切正常，无告警
 
-        # 显示告警条（黄/红配色）
-        text = "\n".join(bar_msgs)
-        self.warning_label.config(text=text)
-        if bar_color == "red":
+        reds = [i for i in issues if i["level"] == validator.RED]
+        yellows = [i for i in issues if i["level"] != validator.RED]
+        max_lines = 6
+        lines = [f"⚠ {i['message']}" for i in reds] + [f"⚙ {i['message']}" for i in yellows]
+        if len(lines) > max_lines:
+            lines = lines[:max_lines] + [f"……另有 {len(lines) - max_lines} 条，详见日志或诊断包"]
+        self.warning_label.config(text="\n".join(lines))
+        if reds:
             self.warning_frame.config(bg="#FDECEA")
             self.warning_label.config(bg="#FDECEA", fg="#B00000")
-        else:  # yellow
+        else:
             self.warning_frame.config(bg="#FFF8E1")
             self.warning_label.config(bg="#FFF8E1", fg="#7A5A00")
         self.warning_frame.pack(
             fill=tk.X, padx=10, pady=(2, 0), before=self._preview_outer_frame
         )
 
-        # 红色级别告警弹窗强制提示
-        if modal_msgs:
-            messagebox.showwarning("解析自检告警", "\n\n".join(modal_msgs))
+        if reds:
+            body = "\n\n".join(i["message"] for i in reds[:10])
+            if len(reds) > 10:
+                body += f"\n\n……等共 {len(reds)} 条"
+            messagebox.showwarning(
+                "解析自检告警",
+                f"{body}\n\n请用 PDF 阅读器对照原文件核对。"
+                f"如确认是工具识别问题，请点「导出诊断包」发给开发支持。",
+            )
 
     def _refresh_table(self):
         """刷新预览表格"""
@@ -557,13 +560,19 @@ class OrderConverterApp:
             count = len(self.mapping)
             self.mapping_label.config(text=f"映射表: 已加载 {count} 条")
             self.status_text.set(f"映射表已加载: {count}条映射规则")
-            # 加载成功，取消"重新加载"高亮
-            self._unhighlight_btn(self.reload_mapping_btn, "重新加载映射表")
+            get_logger().info("映射表已加载: %d 条 (%s)", count, MAPPING_TABLE_PATH)
         except Exception as e:
+            get_logger().exception("映射表加载失败: %s", MAPPING_TABLE_PATH)
             self.mapping = {}
             self.mapping_label.config(text="映射表: 加载失败")
-            messagebox.showerror("错误", f"映射表加载失败:\n{e}")
+            messagebox.showerror(
+                "错误",
+                f"映射表加载失败:\n{e}\n\n常见原因：文件损坏或格式被改动。"
+                f"可从升级时自动生成的备份目录中找回旧的 mapping_table.xlsx。",
+            )
             return
+        # 加载成功，取消"重新加载"高亮（放在 try 之外: 界面问题不应让映射表被判为加载失败）
+        self._unhighlight_btn(self.reload_mapping_btn, "重新加载映射表")
 
         # 自动重新处理链: 映射表重载 → 重新解析PDF → 重新比对图纸
         if auto_reprocess and self.pdf_path.get().strip():
@@ -604,6 +613,21 @@ class OrderConverterApp:
             messagebox.showwarning("提示", "没有数据可导出，请先解析PDF")
             return
 
+        # v1.3.0: 存在红色问题时导出需二次确认（默认按钮为「否」）
+        if self.blocking:
+            reds = [i["message"] for i in self.issues if i["level"] == validator.RED]
+            ok = messagebox.askyesno(
+                "确认导出",
+                "本单解析存在以下问题，导出的数据可能不完整或有误：\n\n"
+                + "\n".join(f"• {m}" for m in reds[:8])
+                + "\n\n确定仍要导出吗？",
+                icon="warning",
+                default="no",
+            )
+            get_logger().warning("红色告警下导出，用户选择: %s", "继续" if ok else "取消")
+            if not ok:
+                return
+
         # 默认文件名
         order_no = self.header_info.get("采购单号", "订单")
         default_name = f"工厂订单_{order_no}.xlsx"
@@ -619,9 +643,16 @@ class OrderConverterApp:
 
         try:
             write_output_excel(self.output_rows, path)
+            get_logger().info("导出成功: %s (%d 行)", path, len(self.output_rows))
             self.status_text.set(f"导出成功: {path}")
             messagebox.showinfo("成功", f"Excel已导出:\n{path}")
+        except PermissionError:
+            get_logger().warning("导出失败（文件被占用）: %s", path)
+            messagebox.showerror(
+                "导出错误", f"导出失败：文件可能正在被 Excel 打开。\n请关闭该文件后重试。\n\n{path}"
+            )
         except Exception as e:
+            get_logger().exception("导出失败: %s", path)
             messagebox.showerror("导出错误", f"导出失败:\n{e}")
 
     # ========== 图纸比对功能 ==========
@@ -1095,6 +1126,50 @@ class OrderConverterApp:
                     "错误", f"无法打开文件夹:\n{e}\n\n路径: {print_folder}"
                 )
 
+    # ========== 诊断 (v1.3.0) ==========
+
+    def _export_diagnostics(self):
+        """生成诊断包 zip（当前 PDF + 解析诊断 + 环境信息 + 日志），供客户发给开发支持"""
+        import diagnostics
+
+        path = self.pdf_path.get().strip()
+        if path and not os.path.isfile(path):
+            path = ""
+        out_dir = os.path.join(APP_DIR, "诊断包")
+        self.status_text.set("正在生成诊断包...")
+        self.root.update()
+        try:
+            zip_path = diagnostics.build_bundle(path, out_dir) if path else None
+            if zip_path is None:
+                # 没选 PDF 时只打包日志与环境信息
+                zip_path = diagnostics.build_bundle("", out_dir)
+        except Exception as e:
+            get_logger().exception("诊断包生成失败")
+            messagebox.showerror("错误", f"诊断包生成失败:\n{e}\n\n日志目录: {get_log_dir()}")
+            return
+        get_logger().info("诊断包已生成: %s", zip_path)
+        self.status_text.set(f"诊断包已生成: {zip_path}")
+        messagebox.showinfo(
+            "诊断包已生成",
+            f"已生成诊断包：\n{zip_path}\n\n请把这个 zip 文件发给开发支持。",
+        )
+        try:
+            os.startfile(out_dir)
+        except Exception:
+            pass
+
+    def report_callback_exception(self, exc, val, tb):
+        """Tk 回调中未捕获的异常：写日志 + 中文弹窗（原先在无控制台模式下被静默吞掉）"""
+        get_logger().error("界面操作异常", exc_info=(exc, val, tb))
+        try:
+            messagebox.showerror(
+                "程序出错",
+                f"操作时发生错误：\n{val}\n\n"
+                f"请点击右上角「导出诊断包」，把生成的 zip 发给开发支持。",
+            )
+        except Exception:
+            pass
+
     # ========== 通用 ==========
 
     def _show_about(self):
@@ -1113,7 +1188,15 @@ class OrderConverterApp:
         )
 
 
-def main():
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    # v1.3.0: 带命令行参数时进入 CLI 模式（Agent / CI / 自检用，见 cli.py / docs/CLI.md）
+    if argv and argv[0] in _cli_commands():
+        import cli
+        sys.exit(cli.main(argv))
+
+    install_excepthook()
+    get_logger().info("启动 %s v%s (%s)", APP_NAME, VERSION, APP_DIR)
     root = tk.Tk()
 
     # Windows高分屏DPI感知
@@ -1133,7 +1216,13 @@ def main():
         style.theme_use("clam")
 
     app = OrderConverterApp(root)
+    root.report_callback_exception = app.report_callback_exception
     root.mainloop()
+
+
+def _cli_commands():
+    import cli
+    return set(cli.COMMANDS) | {"-h", "--help", "--out"}
 
 
 if __name__ == "__main__":

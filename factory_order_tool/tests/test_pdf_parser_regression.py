@@ -173,7 +173,8 @@ def test_post_validate_recovers_missing_items_on_new_layout():
     text = NEW_LAYOUT_TEXT + "\n合计 合计数量: 4,240.00\n采购总含税金额: 1,685.48"
     present = [it for it in P._parse_text_fallback(text) if it["项次"] in ("9", "36")]
     items, w = P._post_validate(present, text)
-    assert w["missing_seq"] == list(range(10, 36))
+    # v1.3.0: 项次自检从 1 开始（片段从第 9 项起，1~8 也计入缺失）
+    assert w["missing_seq"] == [n for n in range(1, 36) if n != 9]
     assert w["fallback_recovered"] == [24]
     assert sorted(int(i["项次"]) for i in items) == [9, 24, 36]
     assert not w["qty_mismatch"] and not w["amount_mismatch"]

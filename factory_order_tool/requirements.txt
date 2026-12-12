@@ -1,2 +1,6 @@
+# 运行时依赖（版本全部锁定，保证本地与 CI 打包一致）。改版本必须跑全量回归 + 安装包自检。
 pdfplumber==0.11.4
+pdfminer.six==20231228
+pypdfium2==4.30.0
+Pillow==11.3.0
 openpyxl==3.1.5
