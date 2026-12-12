@@ -1,0 +1,79 @@
+# 工厂订单转换工具 - Windows 打包流水线（v1.3.0 起）
+# 每次推送 / PR 都会: 全量测试 → PyInstaller 打包 → 安装包自检 → 打包后的 exe 跑全部 golden 样本
+#                   → 模拟客户双击「升级.bat」升级 → 上传「完整包 / 升级包」zip
+# 产物下载: Actions 运行页面 → Artifacts（或 gh api，见 docs/RUNBOOK.md）
+name: build-windows
+
+on:
+  push:
+    branches: [main, "claude/**", "release/**", "fix/**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: factory_order_tool
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+          cache-dependency-path: factory_order_tool/requirements-dev.txt
+
+      - name: 安装依赖（版本锁定）
+        run: python -m pip install -r requirements-dev.txt
+
+      - name: 测试 + 打包 + 安装包自检（build.py）
+        run: python build.py
+
+      - name: 打包后的 exe 跑全部 golden 样本（验证冻结环境与源码一致）
+        shell: pwsh
+        run: |
+          $ver = (python -c "from version import VERSION; print(VERSION)").Trim()
+          $exe = "dist\订单转换工具_v${ver}_完整包\订单转换工具.exe"
+          $pdfs = Get-ChildItem tests\samples\*.pdf | ForEach-Object { $_.FullName }
+          $p = Start-Process -FilePath $exe -ArgumentList (@('golden') + $pdfs + @('--out', "$PWD\dist\golden_frozen.json")) -Wait -PassThru -NoNewWindow
+          Get-Content dist\golden_frozen.json -Encoding UTF8
+          if ($p.ExitCode -ne 0) { throw "打包版 golden 比对失败 (exit $($p.ExitCode))" }
+
+      - name: 模拟客户升级（cmd 调起 升级.bat，校验映射表被保留）
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $ver = (python -c "from version import VERSION; print(VERSION)").Trim()
+          $full = Resolve-Path "dist\订单转换工具_v${ver}_完整包"
+          $up = Resolve-Path "dist\订单转换工具_v${ver}_升级包"
+          $sandbox = Join-Path $env:RUNNER_TEMP 'upgrade-sim'
+          $old = Join-Path $sandbox '订单转换工具'
+          New-Item -ItemType Directory -Force $sandbox | Out-Null
+          Copy-Item $full $old -Recurse
+          Set-Content (Join-Path $old 'settings.json') '{"drawing_dir": "D:/marker"}' -Encoding UTF8
+          $before = (Get-FileHash (Join-Path $old 'mapping_table.xlsx')).Hash
+          $upSim = Join-Path $sandbox 'pkg'
+          Copy-Item $up $upSim -Recurse
+          cmd /c "`"$upSim\升级.bat`" -OldPath `"$old`" -NoLaunch < NUL"
+          if (-not (Test-Path (Join-Path $old '订单转换工具.exe'))) { throw '升级后 exe 不存在' }
+          if ((Get-FileHash (Join-Path $old 'mapping_table.xlsx')).Hash -ne $before) { throw '映射表未被原样保留' }
+          if (-not (Select-String -Path (Join-Path $old 'settings.json') -Pattern 'marker')) { throw 'settings.json 未保留' }
+          if (-not (Get-ChildItem $sandbox -Directory | Where-Object Name -like '订单转换工具-backup-*')) { throw '未生成备份目录' }
+          Write-Host '升级模拟通过'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: order-tool-packages
+          path: |
+            factory_order_tool/dist/*.zip
+            factory_order_tool/dist/build_info.json
+            factory_order_tool/dist/selftest_*.json
+            factory_order_tool/dist/golden_frozen.json
+          retention-days: 30
