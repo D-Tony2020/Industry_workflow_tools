@@ -20,6 +20,11 @@ v1.2.5 鲁棒性建设（解析层防御性改造）:
   - parse_purchase_order 改为返回三元组 (header, items, warnings)，
     把 "静默失败" 转为 "显式告警", GUI 据此向用户主动提示。
 
+v1.3.0 稳定性加固（只加检测，不改已有取值逻辑）:
+  - 项次自检从 1 开始（原先只查 min..max 中间空洞，开头整段漏项不报警）。
+  - 采购单位统一使用 config.KNOWN_UNITS（原主路径只认 PCS，单位为「条/个/套」时数量整列为空）。
+  - 解析末尾调用 validator.validate，结果写入 warnings["issues"]；has_warning 改为「存在红色问题」。
+
 v1.2.11 修复「项次 cell 被整行污染」导致的整项漏识别（久益11-16 第 8~11 项）:
   - 主路径: 生久新版 PDF 部分行表格线异常, pdfplumber 把整个订单项文本塞进第 0 列,
     cells[0] 形如 "8 YY60030113 RoHS/...; 0.2000 376.00 2026-12-12\\n...", 第 1~5 列仍完好。
@@ -30,6 +35,9 @@ v1.2.11 修复「项次 cell 被整行污染」导致的整项漏识别（久益
 """
 import pdfplumber
 import re
+
+import validator
+from config import KNOWN_UNITS
 
 
 # ===== 文本兜底解析所需正则 (v1.2.4, v1.2.11 兼容生久新版排版) =====
@@ -50,7 +58,9 @@ _FALLBACK_QTY_DATE_RE = re.compile(
 )
 _FALLBACK_VER_RE = re.compile(r"^[A-Z][/.]?\d*$")
 # 单位 + 税率；新版该行前面带图号（如 "DX-170406-05 PCS 13.00%" / "- PCS 13.00%"）
-_FALLBACK_UNIT_TAX_RE = re.compile(r"^(?:(\S+)\s+)?(PCS|个|条|套)\s+([\d.]+%)\s*$")
+_FALLBACK_UNIT_TAX_RE = re.compile(
+    rf"^(?:(\S+)\s+)?({validator.unit_regex_alternation()})\s+([\d.]+%)\s*$", re.IGNORECASE
+)
 _TRAILING_VER_RE = re.compile(r"\s+([A-Z][/.]?\d+)$")
 # 备注折行后单独成行的日期（如 "…-WW：" 换行 "2026/11/23"）
 _PURE_DATE_RE = re.compile(rf"^{_DATE}$")
@@ -87,7 +97,8 @@ def parse_purchase_order(pdf_path):
               "actual_total_amount": float,        # 实际项目金额汇总
               "qty_mismatch": bool,               # 数量是否对不上
               "amount_mismatch": bool,            # 金额是否对不上
-              "has_warning": bool,                # 任一告警均为 True 时为 True
+              "has_warning": bool,                # 存在红色问题时为 True（v1.3.0）
+              "issues": [dict],                   # 校验层问题清单（v1.3.0, 见 validator.py）
             }
     """
     header_info = {}
@@ -144,6 +155,7 @@ def _post_validate(items, full_text):
         "qty_mismatch": False,
         "amount_mismatch": False,
         "has_warning": False,
+        "issues": [],
     }
 
     # 1. 项次连续性自检
@@ -155,7 +167,8 @@ def _post_validate(items, full_text):
             pass
 
     if nums:
-        seq_min, seq_max = min(nums), max(nums)
+        # v1.3.0: 从 1 开始检查（订单项次总是从 1 起编），开头整段漏项也能触发兜底
+        seq_min, seq_max = min(1, min(nums)), max(nums)
         missing = sorted(set(range(seq_min, seq_max + 1)) - nums)
         if missing:
             # 发现缺失 -> 全文档兜底重扫一次
@@ -215,11 +228,10 @@ def _post_validate(items, full_text):
             abs(warnings["expected_total_amount"] - actual_amount) > _AMOUNT_TOLERANCE
         )
 
-    warnings["has_warning"] = bool(
-        warnings["fallback_unresolved"]
-        or warnings["qty_mismatch"]
-        or warnings["amount_mismatch"]
-    )
+    # v1.3.0 校验层: 只检测不改值。has_warning = 存在红色问题
+    #   （原三项红色条件 fallback_unresolved / qty_mismatch / amount_mismatch 均包含在内）
+    warnings["issues"] = validator.validate(items, warnings)
+    warnings["has_warning"] = validator.has_red(warnings["issues"])
     return items, warnings
 
 
@@ -370,7 +382,7 @@ def _parse_main_row(cells):
         val = cells[i]
         if not val:
             continue
-        if "\n" in val and "PCS" in val.upper():
+        if "\n" in val and "%" not in val and _is_price_cell(val):
             price_col = val  # "单价\n数量\n单位"
         elif "\n" in val and "%" in val:
             amount_col = val  # "金额\n日期\n税率"
@@ -400,6 +412,18 @@ def _parse_main_row(cells):
         item["交期回复"] = last_cell.strip()
 
     return item
+
+
+def _is_price_cell(val):
+    """判断是否为「单价\n数量\n单位」列。
+
+    v1.2.x 只认 "PCS" in cell；v1.3.0 起最后一行为任一已知单位即可（config.KNOWN_UNITS），
+    保留 PCS 子串判断以保证老行为逐字节不变。
+    """
+    if "PCS" in val.upper():
+        return True
+    last = val.strip().split("\n")[-1].strip().upper()
+    return last in KNOWN_UNITS
 
 
 def _parse_polluted_main_row(cells):
