@@ -63,12 +63,17 @@ python cli.py golden tests/samples/*.pdf                    # 退出码 0 才算
 
 ## 8. 取安装包并交付
 
+CI 在分支推送时把安装包发布为预览版 Release `v<版本>-preview`（每次覆盖），推送 tag `v<版本>` 时发布正式 Release。
+Release 资产用 ASCII 文件名：`OrderTool_v<版本>_upgrade.zip`（升级包）、`OrderTool_v<版本>_full.zip`（完整包）、`build_info.json`。
+
 ```bash
-RUN=<run_id>
-AID=$(gh api repos/D-Tony2020/industry_workflow_tools/actions/runs/$RUN/artifacts --jq '.artifacts[0].id')
-gh api repos/D-Tony2020/industry_workflow_tools/actions/artifacts/$AID/zip > /tmp/pkg.zip
-unzip -o /tmp/pkg.zip -d /tmp/pkg      # 内含 完整包.zip / 升级包.zip / build_info.json / selftest_*.json
+TAG=v1.3.0-preview
+gh api repos/D-Tony2020/industry_workflow_tools/releases/tags/$TAG --jq '.assets[]|"\(.id) \(.name)"'
+gh api -H "Accept: application/octet-stream" repos/D-Tony2020/industry_workflow_tools/releases/assets/<asset_id> > /tmp/OrderTool_upgrade.zip
 ```
+
+（Actions artifact 也有同样内容，但其下载域名在云端 Agent 环境被网络策略拦截，所以以 Release 为准。）
+交付前把文件名改回中文：`订单转换工具_v<版本>_升级包.zip` / `订单转换工具_v<版本>_完整包.zip`。
 
 - 把 `订单转换工具_v<版本>_升级包.zip`（老客户）和 `完整包.zip`（首次部署 / 应急）放到项目文件 `/mnt/project-files/releases/v<版本>/`，
   附上 `更新说明.txt`，在线程里交给 Dean；Dean 电脑已连接时可直接写入他指定的文件夹。
