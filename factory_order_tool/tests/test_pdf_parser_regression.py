@@ -177,3 +177,61 @@ def test_post_validate_recovers_missing_items_on_new_layout():
     assert w["fallback_recovered"] == [24]
     assert sorted(int(i["项次"]) for i in items) == [9, 24, 36]
     assert not w["qty_mismatch"] and not w["amount_mismatch"]
+
+
+# --------------------------------------------------------------------------
+# 其它表格断裂变体（交叉评审 PR#1 仿真 PDF 时发现，v1.2.11 一并加固）
+# --------------------------------------------------------------------------
+NORMAL_ROW_12 = [
+    "12", "YY90000012 RoHS/UL1007/24AWG/YELLOW/L=365mm/NA;\n24AWG单股多芯\n-", None,
+    "0.2040\n320.000\nPCS", "65.28\n2026-12-10\n13.00%", "2026-12-12\nA02",
+]
+
+
+def test_orphan_main_row_without_seq_not_merged_into_previous():
+    """项次 cell 丢失（为空）、料号列以 YY 开头的主行，及其备注行，都不得并入上一项。"""
+    table = HEADER_ROWS + [
+        NORMAL_ROW_7, CONT_ROW_7,
+        [None, "YY90000008 RoHS/UL1007/24AWG/BLACK/L=350mm/【汇川】;\n24AWG单股多芯\nDX-900000-04",
+         None, None, None, None],
+        [None, "SA900000BSANR001 需求11/24 - - -WW：\n2026/11/23", None, None, None, None],
+    ]
+    items = P._parse_table(table)
+    assert [i["项次"] for i in items] == ["7"]
+    assert items[0]["备注"] == "SC900000BUZNR001 需求12/5 - - -WW：2026/11/23"
+
+
+def test_subtable_starting_at_part_column_not_merged():
+    """表格线断开后切出的子表首列就是 YY 编号，不得并入上一项。"""
+    table = [NORMAL_ROW_12, [
+        "YY90000010 RoHS/1007/24AWG/RED/L=335mm/NA【汇川】;\n24AWG单股多芯\nDX-900000-01",
+        "0.1950\n2,960.000\nPCS", "577.20\n2026-12-10\n13.00%", "2026-12-12\nA",
+    ]]
+    items = P._parse_table(table)
+    assert [i["项次"] for i in items] == ["12"]
+    assert items[0]["备注"] == ""
+
+
+def test_fallback_name_and_qty_on_same_line_with_spec_above():
+    """规格单独在锚点上方、品名与数量日期同行，且上一项折行备注尾巴紧挨着。"""
+    text = "\n".join([
+        "SA900000BSANR001 需求11/24 - - -WW：",
+        "2026/11/23",
+        "RoHS/1007/24AWG/RED/L=335mm/NA【汇川】;",
+        "10 YY90000010 0.1950 577.20 2026-12-12",
+        "24AWG单股多芯 2,960.000 2026-12-10",
+        "A",
+        "DX-900000-01 PCS 13.00%",
+        "SB900000BHCNR018 需求12/1 - - -WW：",
+        "2026/11/23",
+        "14 YY90000014 0.2000 10.00 2026-12-12",
+    ])
+    items = _by_seq(P._parse_text_fallback(text))
+    it = items["10"]
+    assert it["规格"] == "RoHS/1007/24AWG/RED/L=335mm/NA【汇川】"
+    assert it["品名"] == "24AWG单股多芯"
+    assert (it["采购数量"], it["出货日期"]) == ("2960.000", "2026-12-10")
+    assert it["交期回复"] == "2026-12-12\nA"
+    assert it["备注"] == "SB900000BHCNR018 需求12/1 - - -WW：2026/11/23"
+    # 上一项折行备注的日期尾巴不得被当成下一项的规格
+    assert items["14"]["规格"] == ""

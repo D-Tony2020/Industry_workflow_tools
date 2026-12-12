@@ -43,8 +43,11 @@ _FALLBACK_MAIN_RE = re.compile(
     rf"^\s*(\d+)\s+(YY\d{{8,}})(?:\s+(.*?))?\s+({_NUM})\s+({_NUM})(?:\s+({_DATE}))?\s*$"
 )
 # 数量 + 到货日期（老排版 yyyy/mm/dd, 新版 yyyy-mm-dd）
-# 新版偶发版本号与之同行（如 "920.000 2026-12-10 A01"）
-_FALLBACK_QTY_DATE_RE = re.compile(rf"^({_NUM})\s+({_DATE})(?:\s+([A-Z][/.]?\d*))?\s*$")
+# 新版偶发版本号与之同行（如 "920.000 2026-12-10 A01"），
+# 或品名与之同行（如 "24AWG单股多芯 1,880.000 2026-12-10"，前缀为品名）
+_FALLBACK_QTY_DATE_RE = re.compile(
+    rf"^(?:(.*?)\s+)?({_NUM})\s+({_DATE})(?:\s+([A-Z][/.]?\d*))?\s*$"
+)
 _FALLBACK_VER_RE = re.compile(r"^[A-Z][/.]?\d*$")
 # 单位 + 税率；新版该行前面带图号（如 "DX-170406-05 PCS 13.00%" / "- PCS 13.00%"）
 _FALLBACK_UNIT_TAX_RE = re.compile(r"^(?:(\S+)\s+)?(PCS|个|条|套)\s+([\d.]+%)\s*$")
@@ -55,6 +58,8 @@ _PURE_DATE_RE = re.compile(rf"^{_DATE}$")
 _PAGE_HAS_ITEM_RE = re.compile(r"^\s*\d+\s+YY\d{8,}", re.MULTILINE)
 # v1.2.11: 项次 cell 被整行文本污染时, 从开头识别「项次 YY编号」
 _POLLUTED_SEQ_RE = re.compile(r"^\s*(\d+)\s+(YY\d{8,})")
+# v1.2.11: 丢了项次的主行 / 从料号列开始的子表, 单元格以 YY 编号开头
+_ORPHAN_YY_RE = re.compile(r"^\s*YY\d{8,}")
 
 # ===== 合计行抓取（v1.2.5）=====
 _TOTAL_QTY_RE = re.compile(r"合计数量[:：]?\s*([\d,]+(?:\.\d+)?)")
@@ -287,6 +292,16 @@ def _parse_table(table):
             if current_item:
                 items.append(current_item)
             current_item = _parse_polluted_main_row(cells)
+        # v1.2.11: 丢了项次的主行（项次 cell 为空、料号列以 YY 编号开头），
+        #   或表格线断开后从料号列开始的子表（首列就是 YY 编号）。
+        #   这类行缺项次无法自行成项, 绝不能当成上一项的续行（会污染上一项）；
+        #   结束当前项并丢弃本行及其后续备注行, 由 _post_validate 全文兜底补回。
+        elif _ORPHAN_YY_RE.match(first_cell) or (
+            not first_cell and _ORPHAN_YY_RE.match(cells[1])
+        ):
+            if current_item:
+                items.append(current_item)
+            current_item = None
         elif current_item and cells[1]:
             # 续行 - 补充备注
             _parse_continuation(current_item, cells)
@@ -490,6 +505,9 @@ def _parse_text_fallback(text):
             for k in range(i - 1, max(-1, i - 3), -1):
                 prev = lines[k].strip()
                 if prev and not _FALLBACK_MAIN_RE.match(prev):
+                    # 上一项折行备注的尾巴（单独一行日期）不是规格
+                    if _PURE_DATE_RE.match(prev):
+                        break
                     if "RoHS" in prev or "UL" in prev.upper() or "/" in prev:
                         item["规格"] = prev.rstrip(";").rstrip("\\")
                     break
@@ -517,13 +535,16 @@ def _parse_text_fallback(text):
                 item["备注"] += n
                 continue
 
-            # 数量 + 日期
-            qd = _FALLBACK_QTY_DATE_RE.match(n)
+            # [品名] + 数量 + 日期 [+ 版本号]
+            qd = _FALLBACK_QTY_DATE_RE.match(n) if not item["采购数量"] else None
             if qd:
-                item["采购数量"] = qd.group(1).replace(",", "")
-                item["出货日期"] = qd.group(2)
-                if qd.group(3):
-                    _set_version(qd.group(3))
+                prefix = (qd.group(1) or "").strip()
+                if prefix and not item["品名"]:
+                    item["品名"] = prefix
+                item["采购数量"] = qd.group(2).replace(",", "")
+                item["出货日期"] = qd.group(3)
+                if qd.group(4):
+                    _set_version(qd.group(4))
                 last_key = "采购数量"
                 continue
 
@@ -571,7 +592,7 @@ def _parse_text_fallback(text):
                 continue
 
             # 续行规格（包含 / 或以 ; 结尾，且品名尚未识别）
-            if not item["品名"] and ("/" in n or n.endswith(";")):
+            if not item["品名"] and not _PURE_DATE_RE.match(n) and ("/" in n or n.endswith(";")):
                 tail = n.rstrip(";").rstrip("\\")
                 if item["规格"]:
                     item["规格"] += " " + tail
