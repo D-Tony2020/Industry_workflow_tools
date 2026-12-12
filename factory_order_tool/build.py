@@ -83,6 +83,8 @@ def step_assemble(ver, build_date):
     shutil.copy2(os.path.join(HERE, "CHANGELOG.md"), full)
     if notes:
         shutil.copy2(notes, os.path.join(full, "更新说明.txt"))
+    _render(os.path.join(RELEASE, "完整包部署说明_template.txt"),
+            os.path.join(full, "部署说明.txt"), ver, build_date)
 
     # ---- 升级包 ----
     os.makedirs(up)
@@ -93,11 +95,17 @@ def step_assemble(ver, build_date):
         shutil.copy2(notes, os.path.join(up, "更新说明.txt"))
     for name in UPGRADE_HELPERS:
         shutil.copy2(os.path.join(RELEASE, name), up)
-    with open(os.path.join(RELEASE, "部署说明_template.txt"), encoding="utf-8") as f:
-        text = f.read().replace("{VERSION}", ver).replace("{BUILD_DATE}", build_date)
-    with open(os.path.join(up, "部署说明.txt"), "w", encoding="utf-8-sig") as f:
-        f.write(text)
+    _render(os.path.join(RELEASE, "部署说明_template.txt"),
+            os.path.join(up, "部署说明.txt"), ver, build_date)
     return full, up
+
+
+def _render(template, dest, ver, build_date):
+    """渲染部署说明模板（UTF-8 with BOM，记事本可直接打开）"""
+    with open(template, encoding="utf-8") as f:
+        text = f.read().replace("{VERSION}", ver).replace("{BUILD_DATE}", build_date)
+    with open(dest, "w", encoding="utf-8-sig") as f:
+        f.write(text)
 
 
 def step_selftest(pkg_dir):
