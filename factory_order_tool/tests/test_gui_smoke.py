@@ -14,8 +14,6 @@ sys.path.insert(0, os.path.join(HERE, ".."))
 
 try:
     import tkinter as tk
-    _root = tk.Tk()
-    _root.destroy()
     HAS_TK = True
 except Exception:  # noqa: BLE001
     HAS_TK = False
@@ -25,10 +23,27 @@ REAL = os.path.join(HERE, "samples", "jiuyi_12-12.pdf")
 
 @unittest.skipUnless(HAS_TK, "无 tkinter 或无显示环境")
 class GuiSmokeTest(unittest.TestCase):
+    # 整个测试类只创建一个 Tk 解释器（Windows 上反复创建/销毁 Tk 会偶发
+    # "invalid command name tcl_findLibrary"），每个用例用 Toplevel 承载主界面。
+    _tk = None
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            cls._tk = tk.Tk()
+            cls._tk.withdraw()
+        except Exception as e:  # noqa: BLE001 — 无显示环境
+            raise unittest.SkipTest(f"无法创建 Tk: {e}")
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls._tk is not None:
+            cls._tk.destroy()
+
     def setUp(self):
         import main
         self.main = main
-        self.root = tk.Tk()
+        self.root = tk.Toplevel(self._tk)
         self.root.withdraw()
         self.mb = mock.patch.multiple(
             "main.messagebox", showinfo=mock.DEFAULT, showwarning=mock.DEFAULT,
